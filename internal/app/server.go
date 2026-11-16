@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -70,21 +71,21 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}()
 	logger.Printf("stable server ID %s (stored in %s)", serverID, serverIDPath)
 	if cfg.PreventSleep {
-		inhibitor, err := acquireSleepInhibitor(ctx)
+		release, err := holdSleepInhibitor(ctx, "LightningBNB Bluetooth bridge server is running", logger)
 		if err != nil {
-			return fmt.Errorf("prevent system sleep: %w", err)
+			return err
 		}
-		defer func() {
-			if err := inhibitor.Close(); err != nil {
-				logger.Printf("release system sleep inhibitor: %v", err)
-			}
-		}()
-		logger.Printf("automatic system sleep prevention enabled")
+		defer release()
 	}
 	if cfg.Benchmark {
 		logger.Printf("advertising %q in benchmark mode", cfg.Name)
 	} else if len(cfg.Services) > 0 {
 		logger.Printf("advertising %q; forwarding configured services", cfg.Name)
+		for _, service := range cfg.Services {
+			if service.IsWildcard() {
+				logger.Printf("proxy rule %q allows %s (server-local addresses only through explicit hosts)", service.Name, service.Target())
+			}
+		}
 	} else {
 		logger.Printf("advertising %q; forwarding TCP streams to %s", cfg.Name, target)
 	}
@@ -113,6 +114,9 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 		handshakeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		hello, err := link.ReadHello(handshakeCtx, packetConn)
 		if err != nil {
+			if errors.Is(err, link.ErrProtocolVersion) {
+				_ = link.SendReject(handshakeCtx, packetConn, link.VersionRejectReason)
+			}
 			cancel()
 			_ = packetConn.Close()
 			logger.Printf("rejecting invalid BLE handshake: %v", err)
@@ -128,10 +132,11 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 			}
 		}
 		if currentLink != nil && !currentLink.Matches(hello.ID) {
-			_ = link.SendReject(handshakeCtx, packetConn, "server busy")
+			snapshot := currentLink.TransportSnapshot()
+			_ = link.SendBusy(handshakeCtx, packetConn, snapshot.ResumeRemaining)
 			cancel()
 			_ = packetConn.Close()
-			logger.Printf("rejected another BLE client while a session is resumable")
+			logger.Printf("rejected different BLE session; retained-session=%s bound=%t resume-remaining=%s", sessionLabel(currentLink), snapshot.Bound, snapshot.ResumeRemaining.Round(time.Millisecond))
 			continue
 		}
 		if hello.Compression && !cfg.Compression {
@@ -196,6 +201,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 				}()
 			}
 		}
+		beforeBind := currentLink.TransportSnapshot()
 		if err := currentLink.BindServer(handshakeCtx, packetConn, hello); err != nil {
 			_ = link.SendReject(handshakeCtx, packetConn, "resume failed")
 			cancel()
@@ -210,8 +216,17 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 			continue
 		}
 		cancel()
+		mode := "fresh"
+		var downtime time.Duration
+		if !createdSession {
+			mode = "resumed"
+			if !beforeBind.DetachedAt.IsZero() {
+				downtime = time.Since(beforeBind.DetachedAt).Round(time.Millisecond)
+			}
+		}
 		logger.Printf(
-			"BLE client connected; packet-mtu=%d compression=%t session has %d-stream limit",
+			"BLE client connected; mode=%s session=%s downtime=%s packet-mtu=%d compression=%t session has %d-stream limit",
+			mode, sessionLabel(currentLink), downtime,
 			currentLink.PacketMTU(),
 			currentLink.Config().Compression,
 			currentLink.Config().MaxConnections,

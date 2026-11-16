@@ -2,9 +2,11 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -180,9 +182,24 @@ func TestServerReportsUnavailableTarget(t *testing.T) {
 	defer serverMux.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	go func() { _ = ServeServer(ctx, serverMux, target, 100*time.Millisecond, nil) }()
-	if _, err := clientMux.Open(ctx); err == nil {
+	messages := make(chan string, 4)
+	go func() {
+		_ = ServeServer(ctx, serverMux, target, 100*time.Millisecond, func(format string, args ...any) {
+			messages <- fmt.Sprintf(format, args...)
+		})
+	}()
+	if _, err := clientMux.OpenService(ctx, "ninfer"); err == nil {
 		t.Fatal("opening a stream to an unavailable target succeeded")
+	}
+	select {
+	case message := <-messages:
+		for _, want := range []string{`service="ninfer"`, "target=" + target, "failed after"} {
+			if !strings.Contains(message, want) {
+				t.Errorf("missing %q in %q", want, message)
+			}
+		}
+	case <-ctx.Done():
+		t.Fatal("target failure was not logged")
 	}
 }
 

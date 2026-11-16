@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +50,10 @@ type Client struct {
 	mu       sync.Mutex
 	endpoint *Endpoint
 	notify   chan struct{}
+
+	// transports pools plain-HTTP proxy connections per proxy rule.
+	transportsMu sync.Mutex
+	transports   map[string]*http.Transport
 }
 
 func NewClient(resumeTimeout time.Duration, maxConnections int, logf func(string, ...any)) *Client {
@@ -124,6 +130,11 @@ func (c *Client) ServeServices(ctx context.Context, listeners map[string][]net.L
 		}
 	}
 	<-ctx.Done()
+	c.transportsMu.Lock()
+	for _, transport := range c.transports {
+		transport.CloseIdleConnections()
+	}
+	c.transportsMu.Unlock()
 	for _, serviceListeners := range listeners {
 		for _, listener := range serviceListeners {
 			_ = listener.Close()
@@ -157,7 +168,30 @@ func (c *Client) serveListener(ctx context.Context, service string, listener net
 
 func (c *Client) handle(parent context.Context, conn net.Conn, service string) {
 	defer func() { <-c.limit }()
+	if IsProxySelector(service) {
+		c.handleProxy(parent, conn, strings.TrimPrefix(service, ProxySelectorPrefix))
+		return
+	}
 	defer conn.Close()
+	stream, err := c.openStream(parent, service)
+	if err != nil {
+		if errors.Is(err, errLinkUnavailable) {
+			c.logf("closing queued connection from %s: %v", conn.RemoteAddr(), err)
+		} else {
+			c.logf("opening bridged stream for %s: %v", conn.RemoteAddr(), err)
+		}
+		return
+	}
+	if err := ProxyWithTraffic(conn, stream, c.traffic); err != nil {
+		c.logf("bridged connection %s ended with error: %v", conn.RemoteAddr(), err)
+	}
+}
+
+var errLinkUnavailable = errors.New("BLE link unavailable")
+
+// openStream waits up to the resume timeout for a bound BLE endpoint, then
+// opens a multiplexed stream for selector.
+func (c *Client) openStream(parent context.Context, selector string) (*mux.Stream, error) {
 	ctx, cancel := context.WithTimeout(parent, c.resumeTimeout)
 	defer cancel()
 	c.mu.Lock()
@@ -168,25 +202,18 @@ func (c *Client) handle(parent context.Context, conn net.Conn, service string) {
 	c.waiting--
 	c.mu.Unlock()
 	if err != nil {
-		c.logf("closing queued connection from %s: %v", conn.RemoteAddr(), err)
-		return
+		return nil, fmt.Errorf("%w: %w", errLinkUnavailable, err)
 	}
 	c.mu.Lock()
 	c.opening++
 	c.mu.Unlock()
 	openCtx, openCancel := context.WithTimeout(ctx, streamOpenTimeout)
-	stream, err := endpoint.Mux.OpenService(openCtx, service)
+	stream, err := endpoint.Mux.OpenService(openCtx, selector)
 	openCancel()
 	c.mu.Lock()
 	c.opening--
 	c.mu.Unlock()
-	if err != nil {
-		c.logf("opening bridged stream for %s: %v", conn.RemoteAddr(), err)
-		return
-	}
-	if err := ProxyWithTraffic(conn, stream, c.traffic); err != nil {
-		c.logf("bridged connection %s ended with error: %v", conn.RemoteAddr(), err)
-	}
+	return stream, err
 }
 
 func (c *Client) waitReady(ctx context.Context) (*Endpoint, error) {

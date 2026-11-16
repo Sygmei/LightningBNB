@@ -98,6 +98,18 @@ func TestClientRejectsNegativeStatsInterval(t *testing.T) {
 	}
 }
 
+func TestBackgroundTrafficStatsDefaultToTenSeconds(t *testing.T) {
+	for _, command := range []string{"client", "server"} {
+		var output bytes.Buffer
+		if err := run(context.Background(), []string{command, "--help"}, strings.NewReader(""), &output, &output, false); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(output.String(), "live traffic stats interval; 0 disables stats (default 10s)") {
+			t.Fatalf("%s has incorrect background stats default: %s", command, output.String())
+		}
+	}
+}
+
 func TestBenchmarkRequiresDeviceWithoutTerminal(t *testing.T) {
 	var output bytes.Buffer
 	if err := run(context.Background(), []string{"benchmark"}, strings.NewReader(""), &output, &output, false); err == nil || !strings.Contains(err.Error(), "--device") {
@@ -166,6 +178,20 @@ func TestPreventSleepFlagIsAvailableOnServer(t *testing.T) {
 		if !strings.Contains(output.String(), flag) {
 			t.Fatalf("server help does not list %s: %q", flag, output.String())
 		}
+	}
+}
+
+func TestPreventSleepFlagIsAvailableOnClientAndBenchmark(t *testing.T) {
+	for _, command := range []string{"client", "benchmark"} {
+		t.Run(command, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := run(context.Background(), []string{command, "--help"}, strings.NewReader(""), &output, &output, false); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), "-prevent-sleep") {
+				t.Fatalf("%s help does not list --prevent-sleep: %q", command, output.String())
+			}
+		})
 	}
 }
 

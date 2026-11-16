@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package app
 
@@ -8,6 +8,6 @@ import (
 	"io"
 )
 
-func acquireSleepInhibitor(context.Context) (io.Closer, error) {
+func acquireSleepInhibitor(context.Context, string) (io.Closer, error) {
 	return nil, errors.New("sleep prevention is unsupported on this platform")
 }

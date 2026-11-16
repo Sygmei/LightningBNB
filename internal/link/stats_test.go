@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+func TestDetachPreservesDiagnosticsAndResumeBudgetAcrossRebind(t *testing.T) {
+	client, server, _, _ := newSessionPair(t, Config{ResumeTimeout: time.Second, ReplayWindow: 4096})
+	defer client.Close()
+	defer server.Close()
+	client.mu.Lock()
+	binding := client.current
+	client.stats.retransmissions = 7
+	client.mu.Unlock()
+	client.failBinding(binding, time.Now(), io.ErrUnexpectedEOF)
+	snapshot := client.TransportSnapshot()
+	detached := client.LastDetachSnapshot()
+	if snapshot.Bound || snapshot.ResumeRemaining <= 0 || snapshot.ResumeRemaining > time.Second {
+		t.Fatalf("invalid detached state: %+v", snapshot)
+	}
+	if detached.PacketMTU == 0 || detached.LastReceived.IsZero() || detached.Retransmissions != 7 || detached.LastDetachReason != io.ErrUnexpectedEOF.Error() {
+		t.Fatalf("lost detach diagnostics: %+v", detached)
+	}
+	nextClient, nextServer := fakePacketPair(40, 40)
+	bindPair(t, client, server, nextClient, nextServer)
+	if got := client.TransportSnapshot(); !got.Bound || got.ResumeRemaining != 0 || !got.DetachedAt.IsZero() {
+		t.Fatalf("invalid rebound state: %+v", got)
+	}
+	if got := client.LastDetachSnapshot(); got != detached {
+		t.Fatalf("rebind changed historical snapshot: %+v", got)
+	}
+}
+
 func TestTransportSnapshotTracksPacketsACKsAndOutstandingBytes(t *testing.T) {
 	client, server, _, _ := newSessionPair(t, Config{ReplayWindow: 4096})
 	defer client.Close()

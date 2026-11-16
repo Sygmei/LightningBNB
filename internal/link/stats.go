@@ -9,6 +9,8 @@ type TransportSnapshot struct {
 	Bound                        bool
 	DetachCount                  uint64
 	LastDetachReason             string
+	DetachedAt                   time.Time
+	ResumeRemaining              time.Duration
 	HeartbeatPending             bool
 	HeartbeatConsecutiveFailures int
 	LastReceived                 time.Time
@@ -34,6 +36,7 @@ type TransportSnapshot struct {
 	FlightLimitPackets           int
 	BufferedRXBytes              uint64
 	PacketMTU                    int
+	TransportDroppedPackets      uint64
 }
 
 type transportStats struct {
@@ -58,11 +61,24 @@ type transportStats struct {
 func (s *Session) TransportSnapshot() TransportSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.transportSnapshotLocked()
+}
+
+// LastDetachSnapshot preserves the binding's state before it is removed,
+// including MTU, last receive time and in-flight bytes, even after a rebind.
+func (s *Session) LastDetachSnapshot() TransportSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastDetachSnapshot
+}
+
+func (s *Session) transportSnapshotLocked() TransportSnapshot {
 
 	snapshot := TransportSnapshot{
 		Bound:                 s.current != nil && !s.closed,
 		DetachCount:           s.detachCount,
 		LastDetachReason:      s.lastDetachReason,
+		DetachedAt:            s.detachedAt,
 		DataTXPackets:         s.stats.dataTXPackets,
 		DataTXBytes:           s.stats.dataTXBytes,
 		DataRXPackets:         s.stats.dataRXPackets,
@@ -82,7 +98,13 @@ func (s *Session) TransportSnapshot() TransportSnapshot {
 		OutstandingBytes:      s.txNext - s.txBase,
 		BufferedRXBytes:       uint64(len(s.rxBuf) + s.rxPendingBytes),
 	}
+	if s.current == nil && !s.closed && !s.detachedAt.IsZero() {
+		snapshot.ResumeRemaining = max(0, time.Until(s.detachedAt.Add(s.config.ResumeTimeout)))
+	}
 	if s.current != nil {
+		if diagnostics, ok := s.current.conn.(interface{ DroppedPackets() uint64 }); ok {
+			snapshot.TransportDroppedPackets = diagnostics.DroppedPackets()
+		}
 		snapshot.HeartbeatPending = s.current.heartbeatPending
 		snapshot.HeartbeatConsecutiveFailures = s.current.heartbeatFailures
 		snapshot.LastReceived = s.current.lastRX

@@ -8,6 +8,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sygmei/LightningBNB/internal/link"
@@ -243,13 +244,14 @@ func (s *peripheralServer) closeCurrent() {
 }
 
 type serverPacketConn struct {
-	tx       *bluetooth.Characteristic
-	incoming chan []byte
-	receive  chan []byte
-	done     chan struct{}
-	once     sync.Once
-	onClose  func()
-	sendMu   packetSendLock
+	tx             *bluetooth.Characteristic
+	incoming       chan []byte
+	receive        chan []byte
+	done           chan struct{}
+	once           sync.Once
+	onClose        func()
+	sendMu         packetSendLock
+	droppedPackets atomic.Uint64
 }
 
 func newServerPacketConn(tx *bluetooth.Characteristic) *serverPacketConn {
@@ -270,6 +272,7 @@ func (c *serverPacketConn) push(packet []byte) {
 	case <-c.done:
 	default:
 		// The reliable layer will retransmit when no ACK is returned.
+		c.droppedPackets.Add(1)
 	}
 }
 
@@ -316,6 +319,7 @@ func (c *serverPacketConn) Send(ctx context.Context, packet []byte) error {
 }
 
 func (c *serverPacketConn) Receive() <-chan []byte { return c.receive }
+func (c *serverPacketConn) DroppedPackets() uint64 { return c.droppedPackets.Load() }
 func (c *serverPacketConn) MTU() int               { return maxPacketMTU }
 func (c *serverPacketConn) Close() error {
 	c.close()

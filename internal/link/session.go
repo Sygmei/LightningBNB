@@ -121,12 +121,13 @@ type Session struct {
 	readDeadline  time.Time
 	writeDeadline time.Time
 
-	notify           chan struct{}
-	done             chan struct{}
-	closed           bool
-	err              error
-	detachCount      uint64
-	lastDetachReason string
+	notify             chan struct{}
+	done               chan struct{}
+	closed             bool
+	err                error
+	detachCount        uint64
+	lastDetachReason   string
+	lastDetachSnapshot TransportSnapshot
 }
 
 func NewSession(cfg Config) (*Session, error) {
@@ -198,7 +199,7 @@ func (s *Session) BindClient(ctx context.Context, conn PacketConn) error {
 			case packet, ok := <-conn.Receive():
 				if !ok {
 					retry.Stop()
-					return errors.New("BLE connection closed during handshake")
+					return fmt.Errorf("BLE connection closed during handshake (the server may run an older LightningBNB protocol than v%d)", protocol.Version)
 				}
 				if len(packet) > 0 && packet[0] == packetReject {
 					retry.Stop()
@@ -747,10 +748,13 @@ func (s *Session) failBinding(b *binding, detachedAt time.Time, reason error) {
 		s.mu.Unlock()
 		return
 	}
-	s.current = nil
 	s.detachedAt = detachedAt
 	s.detachCount++
 	s.lastDetachReason = reason.Error()
+	s.lastDetachSnapshot = s.transportSnapshotLocked()
+	s.lastDetachSnapshot.Bound = false
+	s.lastDetachSnapshot.ResumeRemaining = s.config.ResumeTimeout
+	s.current = nil
 	b.cancel()
 	s.signalLocked()
 	timeout := s.config.ResumeTimeout

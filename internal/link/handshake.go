@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sygmei/LightningBNB/internal/protocol"
@@ -26,6 +28,10 @@ const (
 	capabilityCompression byte = 1 << 0
 	knownCapabilities          = capabilityCompression
 )
+
+// VersionRejectReason is the REJECT text a server sends to a client speaking
+// another protocol version. It must fit the 18-byte REJECT diagnostic.
+var VersionRejectReason = fmt.Sprintf("protocol v%d needed", protocol.Version)
 
 type SessionID [16]byte
 
@@ -64,6 +70,32 @@ func RejectionReason(err error) string {
 		return rejected.Reason
 	}
 	return ""
+}
+
+// BusyRemaining recognizes both legacy busy rejections and the optional
+// remaining retention time. This is diagnostic text within the existing
+// REJECT packet, so older peers continue to reject/retry normally.
+func BusyRemaining(err error) (time.Duration, bool) {
+	reason := RejectionReason(err)
+	if reason == "server busy" {
+		return 0, true
+	}
+	value, ok := strings.CutPrefix(reason, "busy ")
+	if !ok {
+		return 0, false
+	}
+	ms, parseErr := strconv.ParseUint(value, 10, 32)
+	if parseErr != nil || ms == 0 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+func SendBusy(ctx context.Context, conn PacketConn, remaining time.Duration) error {
+	if remaining <= 0 {
+		return SendReject(ctx, conn, "server busy")
+	}
+	return SendReject(ctx, conn, fmt.Sprintf("busy %d", durationMilliseconds(remaining)))
 }
 
 func ReadHello(ctx context.Context, conn PacketConn) (Hello, error) {

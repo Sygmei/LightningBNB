@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tinygo.org/x/bluetooth"
@@ -18,13 +19,14 @@ type clientPacketConn struct {
 	tx       bluetooth.DeviceCharacteristic
 	mtu      int
 
-	incoming chan []byte
-	receive  chan []byte
-	done     chan struct{}
-	once     sync.Once
-	sendMu   packetSendLock
-	withACK  bool
-	onClose  func()
+	incoming       chan []byte
+	receive        chan []byte
+	done           chan struct{}
+	once           sync.Once
+	sendMu         packetSendLock
+	withACK        bool
+	onClose        func()
+	droppedPackets atomic.Uint64
 }
 
 func newClientPacketConn(id, serverID string, device bluetooth.Device, rx, tx bluetooth.DeviceCharacteristic) *clientPacketConn {
@@ -49,6 +51,7 @@ func (c *clientPacketConn) start() error {
 		case <-c.done:
 		default:
 			// The reliable link will request retransmission when its ACK does not advance.
+			c.droppedPackets.Add(1)
 		}
 	}); err != nil {
 		return err
@@ -129,6 +132,7 @@ func (c *clientPacketConn) Send(ctx context.Context, packet []byte) error {
 }
 
 func (c *clientPacketConn) Receive() <-chan []byte { return c.receive }
+func (c *clientPacketConn) DroppedPackets() uint64 { return c.droppedPackets.Load() }
 func (c *clientPacketConn) MTU() int               { return c.mtu }
 func (c *clientPacketConn) Close() error {
 	c.close(true)

@@ -15,6 +15,7 @@ import (
 	"github.com/Sygmei/LightningBNB/internal/bridge"
 	"github.com/Sygmei/LightningBNB/internal/link"
 	"github.com/Sygmei/LightningBNB/internal/mux"
+	"github.com/Sygmei/LightningBNB/internal/protocol"
 	"github.com/Sygmei/LightningBNB/internal/traffic"
 )
 
@@ -31,6 +32,7 @@ type ClientConfig struct {
 	StatsTUI           bool
 	Compression        bool
 	TransportDebug     bool
+	PreventSleep       bool
 	Benchmark          *BenchmarkClientConfig
 	SuppressListenAddr bool
 	Interactive        bool
@@ -72,7 +74,13 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			listeners[service.Remote] = append(listeners[service.Remote], listener)
 			allListeners = append(allListeners, listener)
 			if !cfg.SuppressListenAddr {
-				if service.Remote == "" {
+				if rule, isProxy := strings.CutPrefix(service.Remote, bridge.ProxySelectorPrefix); isProxy {
+					if rule == "" {
+						_, _ = fmt.Fprintf(cfg.Output, "PROXY_ADDR=%s\n", listener.Addr())
+					} else {
+						_, _ = fmt.Fprintf(cfg.Output, "PROXY_ADDR[%s]=%s\n", rule, listener.Addr())
+					}
+				} else if service.Remote == "" {
 					_, _ = fmt.Fprintf(cfg.Output, "LISTEN_ADDR=%s\n", listener.Addr())
 				} else {
 					_, _ = fmt.Fprintf(cfg.Output, "LISTEN_ADDR[%s]=%s\n", service.Remote, listener.Addr())
@@ -98,6 +106,13 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			_ = listener.Close()
 		}
 	}()
+	if cfg.PreventSleep {
+		release, err := holdSleepInhibitor(ctx, "LightningBNB Bluetooth bridge client is running", logger)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 
 	adapter := ble.NewAdapter()
 	deviceID := cfg.DeviceID
@@ -166,7 +181,8 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			startTransportDebugReporter(ctx, linkSession, logger.Printf)
 		}
 		clientBridge.SetEndpoint(&bridge.Endpoint{Link: linkSession, Mux: muxSession, Reset: func() { _ = linkSession.Close() }})
-		logger.Printf("starting BLE session for server %s", deviceID)
+		logger.Printf("starting BLE session=%s for server %s", sessionLabel(linkSession), deviceID)
+		connectedOnce := false
 
 		for ctx.Err() == nil {
 			select {
@@ -238,7 +254,23 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				if packetConn != nil {
 					_ = packetConn.Close()
 				}
-				logger.Printf("connect to server: %v", err)
+				if remaining, busy := link.BusyRemaining(err); busy {
+					// The handshake reached the right device; rescanning would
+					// waste time and can cause another temporary BLE connection.
+					lastDevice = &device
+					delay := busyRetryDelay(remaining)
+					logger.Printf("server retaining another session; resume-remaining=%s retry-in=%s session=%s", remaining.Round(time.Millisecond), delay, sessionLabel(linkSession))
+					if !waitContext(ctx, delay) {
+						break
+					}
+					continue
+				}
+				logger.Printf("connect to server session=%s: %v", sessionLabel(linkSession), err)
+				if reason := link.RejectionReason(err); strings.HasPrefix(reason, "protocol v") {
+					_ = muxSession.Close()
+					_ = linkSession.Close()
+					return fmt.Errorf("server requires a different LightningBNB version (%s); this client speaks protocol v%d", reason, protocol.Version)
+				}
 				if link.RejectionReason(err) == "resume failed" {
 					logger.Printf("server no longer has the resumable session; starting a fresh session")
 					_ = muxSession.Close()
@@ -250,9 +282,18 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				}
 				continue
 			}
+			mode := "fresh"
+			if connectedOnce {
+				mode = "resumed"
+			}
+			if !connectedOnce && hasProxyServices(cfg.Services) {
+				go warnUnmatchedProxyRules(ctx, muxSession, cfg.Services, logger.Printf)
+			}
+			connectedOnce = true
 			logger.Printf(
-				"connected to %s; packet-mtu=%d compression=%t",
+				"connected to %s; mode=%s session=%s packet-mtu=%d compression=%t",
 				deviceID,
+				mode, sessionLabel(linkSession),
 				linkSession.PacketMTU(),
 				linkSession.Config().Compression,
 			)
@@ -274,7 +315,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				if len(clientServices) == 0 {
 					_ = muxSession.Close()
 					_ = linkSession.Close()
-					return errors.New("server advertised no services")
+					return errors.New("server advertised no fixed services; reach its proxy rules with --service LOCAL_PORT:*")
 				}
 				if err := openListeners(clientServices); err != nil {
 					for _, opened := range allListeners {
@@ -386,4 +427,50 @@ func waitContext(ctx context.Context, duration time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+func hasProxyServices(services []ClientService) bool {
+	for _, service := range services {
+		if bridge.IsProxySelector(service.Remote) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnUnmatchedProxyRules reports proxy ports that the server's advertised
+// rules cannot serve. The server still enforces its rules on every request.
+func warnUnmatchedProxyRules(ctx context.Context, session *mux.Session, services []ClientService, logf func(string, ...any)) {
+	servicesCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	advertised, err := session.Services(servicesCtx)
+	cancel()
+	if err != nil {
+		return
+	}
+	for _, service := range services {
+		rule, isProxy := strings.CutPrefix(service.Remote, bridge.ProxySelectorPrefix)
+		if !isProxy {
+			continue
+		}
+		if warning := proxyRuleWarning(rule, advertised); warning != "" {
+			logf("proxy port %d: %s", service.LocalPort, warning)
+		}
+	}
+}
+
+func proxyRuleWarning(rule string, advertised []mux.Service) string {
+	if rule != "" {
+		for _, service := range advertised {
+			if service.Name == rule {
+				return ""
+			}
+		}
+		return fmt.Sprintf("server advertises no rule named %q; every request will be denied", rule)
+	}
+	for _, service := range advertised {
+		if service.IsWildcard() {
+			return ""
+		}
+	}
+	return "server advertises no wildcard rules; only its fixed services are reachable"
 }

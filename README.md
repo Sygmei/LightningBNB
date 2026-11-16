@@ -18,6 +18,8 @@ LightningBNB v1 has no application-level authentication or encryption. Pairing i
 
 Use it only between devices you control in a trusted physical environment. The safer defaults bind the client to `127.0.0.1` and let only the server operator select a fixed target, but they do not authenticate a nearby Bluetooth peer.
 
+Wildcard services (see [Universal proxy](#universal-proxy)) turn the server into a proxy for every destination their rules match. Any nearby device that can connect over Bluetooth can use them, so keep the rules as narrow as you can and never bind a client proxy port to a non-loopback `--listen-host` on an untrusted network.
+
 ## Build from source
 
 LightningBNB requires Go 1.25 or newer.
@@ -91,6 +93,51 @@ Pair the two computers with the operating-system Bluetooth tools first, then sta
 ./lightningbnb services --device DEVICE_ID
 ```
 
+### Universal proxy
+
+A server service can be a *wildcard rule* instead of a fixed target. The client
+then exposes a local SOCKS5 / HTTP proxy port, and applications choose any
+destination the server's rules allow. The server resolves DNS and connects.
+
+```sh
+# Server: allow any host on port 443, anything under home.lan, and one subnet.
+./lightningbnb server --service web:*:443 --service lan:*.home.lan:* --service office:10.0.0.0/8:8000-8100
+
+# Client: one proxy port for every rule, and one limited to the "web" rule.
+./lightningbnb client --device DEVICE_ID --service 1080:* --service 1443:*web
+
+# Use it from any SOCKS5 or HTTP-proxy aware application.
+curl --proxy socks5h://127.0.0.1:1080 -O https://example.com/file.zip
+curl --proxy http://127.0.0.1:1080 http://nas.home.lan/status
+```
+
+Rule hosts may be `*`, a `*.domain` glob (subdomains only), a CIDR such as
+`10.0.0.0/8` or `[fd00::/8]`, or an exact hostname or IP. Ports may be a single
+port, an inclusive range `FIRST-LAST`, or `*`. A rule with a port range on the
+default target host, such as `--service local:*`, is also a wildcard rule.
+
+`*`, globs, and CIDRs never reach the server's own services: destinations
+resolving to loopback, unspecified, or the server's interface addresses are
+denied. Expose those with an explicit host rule such as
+`--service local:localhost:*`. Fixed services also count as exact rules, so a
+proxy port can reach every advertised `NAME:HOST:PORT` target. The server
+checks the resolved addresses and connects to exactly those, so a DNS answer
+cannot sneak past these checks.
+
+Proxy ports accept SOCKS5 `CONNECT` without authentication (IPv4, IPv6, and
+domain addresses; prefer `socks5h://` so the server resolves names), HTTP
+`CONNECT` tunnels for HTTPS, and plain `http://` absolute-form requests with
+keep-alive. UDP, SOCKS `BIND`, and SOCKS4 are not supported. Failures map to
+SOCKS replies and HTTP status codes: denied by the rules (`0x02` / 403),
+connection refused (`0x05` / 502), DNS failure or timeout (`0x04` / 502 or
+504), and unreachable (`0x03` / 502).
+
+The client prints `PROXY_ADDR=HOST:PORT` (or `PROXY_ADDR[RULE]=...`) for each
+proxy port and warns when the server advertises no matching rule.
+`--all-services` skips wildcard rules because they have no single target, and
+`lightningbnb services` lists them as proxy rules. Browsers open many
+connections, so consider raising `--max-connections` on both sides.
+
 For compressible traffic such as HTTP, JSON, and LLM token streams, allow compression on the server and request it on the client:
 
 ```sh
@@ -98,10 +145,11 @@ For compressible traffic such as HTTP, JSON, and LLM token streams, allow compre
 ./lightningbnb client --device DEVICE_ID --compression
 ```
 
-To keep the server computer awake while the bridge is running:
+To keep the server or client computer awake while the bridge is running:
 
 ```sh
 ./lightningbnb server --target-port 8080 --prevent-sleep
+./lightningbnb client --device DEVICE_ID --prevent-sleep
 ```
 
 An uncompressed client can still use a server started with `--compression`. A client requesting compression is rejected explicitly when the server did not enable it.
@@ -124,11 +172,12 @@ With `--service`, the client prints one `LISTEN_ADDR[service]=...` line per loca
 --scan-timeout      duration of each scan (default 30s)
 --resume-timeout    BLE recovery window (default 60s)
 --max-connections   active plus waiting TCP connection limit (default 32)
---stats-interval    live traffic stats interval; 0 disables stats (default 1s)
+--stats-interval    traffic stats interval; 0 disables (default 1s in a terminal, 10s in logs)
 --compression       compress TCP payloads; the server must allow compression
 --transport-debug   log reliable-link packet, ACK, retransmission, and send-latency diagnostics
---service           local-port:server-service; repeat for multiple local listeners
+--service           local-port:server-service, or local-port:* / local-port:*RULE for a SOCKS5/HTTP proxy port; repeat for multiple local listeners
 --all-services      forward every advertised service on its advertised local port
+--prevent-sleep     prevent automatic system sleep while the client is running
 ```
 
 `--all-services` discovers the server's `SERVICE_LIST` after connecting, then
@@ -145,7 +194,7 @@ cannot be combined with `--service` or an explicit `--listen-port`.
 --dial-timeout      target connection timeout (default 10s)
 --resume-timeout    BLE recovery window (default 60s)
 --max-connections   multiplexed TCP connection limit (default 32)
---stats-interval    live traffic stats interval; 0 disables stats (default 1s)
+--stats-interval    traffic stats interval; 0 disables (default 1s in a terminal, 10s in logs)
 --benchmark         handle in-memory throughput streams instead of a TCP target
 --compression       allow clients to negotiate compressed TCP payloads
 --prevent-sleep     prevent automatic system sleep while the server is running
@@ -153,7 +202,7 @@ cannot be combined with `--service` or an explicit `--listen-port`.
 --no-ble-recovery   disable automatic Windows Bluetooth radio and service recovery
 --server-id-file    persistent server ID file (default: OS user configuration directory)
 --transport-debug   log reliable-link packet, ACK, retransmission, and send-latency diagnostics
---service           service-name:server-port or service-name:host:port; repeat to advertise multiple targets
+--service           name:port or name:host:port; host may be *, *.domain, or a CIDR and port may be * or FIRST-LAST for proxy rules; repeat to advertise multiple targets
 ```
 
 `NAME:PORT` is the local-target form and forwards to `--target-host` (which
@@ -161,9 +210,10 @@ defaults to `localhost`). `NAME:HOST:PORT` overrides the host for that service,
 so the server can forward to a non-local target such as
 `google:google.com:443`. The host is resolved and contacted by the server;
 clients see the service name and advertised target, including the host for
-remote targets.
+remote targets. Wildcard hosts and port ranges make a proxy rule instead of a
+fixed target; see [Universal proxy](#universal-proxy).
 
-`--prevent-sleep` keeps the system awake for the lifetime of the server process without forcing the display to remain on. The native inhibitor is released on clean shutdown. On Windows, explicit user actions such as selecting Sleep or closing a laptop lid can still suspend the computer.
+`--prevent-sleep` (server, client, and `benchmark`) keeps the system awake for the lifetime of the process without forcing the display to remain on. The native inhibitor is released on clean shutdown. It uses systemd-logind on Linux, `SetThreadExecutionState` on Windows, and an IOKit `PreventUserIdleSystemSleep` power assertion on macOS (visible in `pmset -g assertions`). It only blocks idle sleep: on every platform, explicit user actions such as selecting Sleep or closing a laptop lid can still suspend the computer.
 
 `--skip-ble-checks` bypasses the Windows adapter capability preflight only. It
 does not force advertising when Windows rejects the actual GATT advertisement;
@@ -252,6 +302,29 @@ connections are retained. Transport diagnostics expose `hb-tx`, `hb-rx`, and
 `hb-fail` counters when `--transport-debug` is enabled.
 
 One server accepts one BLE client at a time. That client may carry up to 32 TCP streams by default.
+
+Connection logs distinguish `mode=fresh` from `mode=resumed`, identify the
+session with a short fingerprint, and report the server-side recovery downtime.
+If a client restarts with a new session while the old one remains resumable,
+the server retains the old session until its timeout. Busy replies include the
+remaining retention time when known; updated clients retry the known device
+with a bounded delay instead of repeatedly rediscovering it. An active session
+is never displaced just because another client connects. Increasing
+`--resume-timeout` also increases how long a restarted client may have to wait.
+
+Every detected detach records transport counters and the binding state at the
+failure, even without `--transport-debug`: heartbeat failures, retransmissions,
+MTU, send latency, queued bytes, receive age, and `binding-rx-dropped` (packets
+dropped by the local BLE receive queue during that binding). These are
+diagnostics, not proof of a radio fault. `--transport-debug` adds one-second
+reports for a controlled reproduction and should be enabled on both peers.
+Normal client/server logging defaults to one report every ten seconds when
+stderr is redirected, while terminal dashboards and the benchmark client retain their
+one-second defaults. An explicit `--stats-interval` always overrides the default.
+
+Target connection failures include the service selector and resolved target
+configuration. Successful TCP dials taking at least one second are logged too,
+which helps separate upstream DNS/TCP delays from BLE recovery.
 
 ## Troubleshooting
 

@@ -18,7 +18,7 @@ const (
 	loginManagerInhibit     = "org.freedesktop.login1.Manager.Inhibit"
 )
 
-func acquireSleepInhibitor(ctx context.Context) (io.Closer, error) {
+func acquireSleepInhibitor(ctx context.Context, reason string) (io.Closer, error) {
 	connection, err := dbus.SystemBus()
 	if err != nil {
 		return nil, fmt.Errorf("connect to system D-Bus: %w", err)
@@ -35,7 +35,7 @@ func acquireSleepInhibitor(ctx context.Context) (io.Closer, error) {
 			0,
 			"sleep:idle",
 			"LightningBNB",
-			"Bluetooth bridge server is running",
+			reason,
 			"block",
 		).
 		Store(&descriptor)

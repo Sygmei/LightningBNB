@@ -8,12 +8,15 @@ import (
 )
 
 // Version is the on-wire LightningBNB protocol version.
-const Version uint8 = 3
+const Version uint8 = 4
 
 const (
 	HeaderSize      = 9
 	MaxDataPayload  = 16 * 1024
 	MaxErrorPayload = 256
+	// MaxOpenPayload bounds an OPEN selector. It fits a 64-byte rule name, a
+	// separator, a bracketed 253-byte DNS name or IPv6 literal, and a port.
+	MaxOpenPayload = 330
 )
 
 type FrameType uint8
@@ -91,7 +94,7 @@ func Validate(frame Frame) error {
 			return fmt.Errorf("%w: frame type %d must not contain a payload", ErrInvalidFrame, frame.Type)
 		}
 	case FrameOpen:
-		if len(frame.Payload) > 128 {
+		if len(frame.Payload) > MaxOpenPayload {
 			return fmt.Errorf("%w: service selector too long", ErrInvalidFrame)
 		}
 	case FrameOpenError, FrameReset:

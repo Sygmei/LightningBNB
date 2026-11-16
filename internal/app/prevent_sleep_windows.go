@@ -27,7 +27,7 @@ type windowsSleepInhibitor struct {
 	closeErr  error
 }
 
-func acquireSleepInhibitor(ctx context.Context) (io.Closer, error) {
+func acquireSleepInhibitor(ctx context.Context, _ string) (io.Closer, error) {
 	inhibitor := &windowsSleepInhibitor{
 		done:   make(chan struct{}),
 		closed: make(chan error, 1),

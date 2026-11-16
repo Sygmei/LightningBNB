@@ -1,4 +1,4 @@
-# LightningBNB protocol version 3
+# LightningBNB protocol version 4
 
 All multi-byte integers use network byte order (big endian). Receivers reject malformed lengths, invalid stream state, unavailable replay offsets, and unsupported protocol versions.
 
@@ -69,6 +69,15 @@ Disconnect diagnostics report receive closure, packet errors, heartbeat send
 errors, or exhausted heartbeat responses. Clients try the last known device
 once before a full discovery scan.
 
+A `REJECT` may contain `busy N`, where N is the remaining retained-session
+window in milliseconds (a positive unsigned 32-bit value). This fits in the
+existing bounded diagnostic text; legacy peers treat it as an ordinary
+rejection. `server busy` remains valid when the owner is still bound or the
+remaining window is unknown. Updated clients recognize both forms, preserve
+the known platform device after these rejections, and wait between one and
+five seconds before retrying. This does not authorize replacement of another
+session or extend its retention deadline.
+
 `CLOSE` ends the logical session. A detached transport does not emit `CLOSE`; it waits for reattachment until the negotiated timeout.
 
 ## TCP multiplexing
@@ -83,16 +92,18 @@ Client-created stream IDs are non-zero odd integers. Payloads are limited to 16 
 
 | Type | Value | Payload |
 | --- | --- | --- |
-| `OPEN` | `0x01` | optional UTF-8 service selector (empty for the legacy single-target form) |
+| `OPEN` | `0x01` | optional UTF-8 selector, at most 330 bytes: empty (legacy single target), a service name, a numeric port, `HOST:PORT`, or `RULE@HOST:PORT` |
 | `OPEN_OK` | `0x02` | none |
 | `OPEN_ERROR` | `0x03` | UTF-8 diagnostic, at most 256 bytes |
 | `DATA` | `0x04` | TCP bytes, 1–16384 bytes |
 | `WINDOW_UPDATE` | `0x05` | consumed byte count `u32` |
 | `FIN` | `0x06` | none |
 | `RESET` | `0x07` | UTF-8 diagnostic, at most 256 bytes |
-| `SERVICE_LIST` | `0x08` | stream ID zero; service count followed by name length `u8`, name, host length `u16`, host, and port `u16` for each service |
+| `SERVICE_LIST` | `0x08` | stream ID zero; service count `u16` followed by name length `u8`, name, host length `u16`, host (at most 255 bytes), first port `u16`, and last port `u16` for each service |
 
-The server sends one `SERVICE_LIST` after the mux session starts. Each service entry contains its configured target host; an empty host means the server's default target host. An `OPEN` selector may be a configured service name or a numeric port. Numeric selectors are resolved only against advertised services; an unadvertised port produces `OPEN_ERROR`. The client does not forward data until `OPEN_OK`; target DNS, refusal, and timeout failures produce `OPEN_ERROR`. A server started with `--benchmark` sends an empty list and approves each `OPEN` as an in-memory benchmark stream instead of dialing a TCP target.
+The server sends one `SERVICE_LIST` after the mux session starts. Each service entry contains its configured target host; an empty host means the server's default target host. The first and last ports are equal for a single port. An `OPEN` selector may be a configured service name or a numeric port. Numeric selectors are resolved only against advertised services; an unadvertised port produces `OPEN_ERROR`.
+
+An entry whose host contains `*` or `/`, or whose last port is greater than its first, is a *wildcard rule*. Its host is `*`, a `*.suffix` DNS glob matching subdomains, a CIDR (IPv6 without brackets), or an exact host. Wildcard rules are never selected by name or port. Client proxy ports send `HOST:PORT` (IPv6 hosts bracketed) or `RULE@HOST:PORT` selectors instead; a selector containing `:` is always a destination, because service names cannot contain `:`, `@`, or a leading `*`. The server checks the destination against every rule (or only the named one); fixed services count as exact rules. It resolves names itself and dials only the resolved addresses some matching rule admits. `*`, glob, and CIDR matches exclude loopback, unspecified, and the server's own interface addresses; exact hosts admit them. A failed destination produces an `OPEN_ERROR` starting with a category, `denied:`, `dns:`, `refused:`, `timeout:`, or `unreachable:`, then a diagnostic. The client does not forward data until `OPEN_OK`; target DNS, refusal, and timeout failures produce `OPEN_ERROR`. A server started with `--benchmark` sends an empty list and approves each `OPEN` as an in-memory benchmark stream instead of dialing a TCP target.
 
 Each stream starts with a 64 KiB receive window. `DATA` consumes window space, and application reads return it through `WINDOW_UPDATE`. The sender splits writes into at most 16 KiB frames and schedules at most one frame per ready stream before rotating to another ready stream.
 
@@ -102,7 +113,7 @@ With compression negotiated, each `DATA` payload starts with an encoding byte: `
 
 ## Compatibility and security
 
-Protocol changes that alter these fields or state transitions require a new version. Unknown versions are rejected during `HELLO_ID`/`HELLO_ACK`; there is no downgrade negotiation in v1.
+Protocol changes that alter these fields or state transitions require a new version. Unknown versions are rejected during `HELLO_ID`/`HELLO_ACK`; there is no downgrade negotiation. A server rejects a client speaking another version with `REJECT` text `protocol vN needed`. Version 4 widened `OPEN` selectors and added the last-port field to `SERVICE_LIST` for wildcard rules, so version 3 and version 4 peers cannot connect to each other.
 
 The session ID prevents accidental attachment to the wrong retained state but is not an authentication credential. Pairing is not initiated or enforced by this protocol, and the stream is not encrypted at the application layer.
 

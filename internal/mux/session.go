@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Sygmei/LightningBNB/internal/protocol"
@@ -17,6 +19,7 @@ const (
 	InitialStreamWindow = 64 * 1024
 	acceptBacklogFactor = 2
 	maxServiceName      = 64
+	maxServiceHost      = 255
 )
 
 var (
@@ -50,15 +53,65 @@ type Session struct {
 	servicesErr   error
 }
 
+// OpenError is the server's OPEN_ERROR diagnostic for a stream it refused.
+type OpenError struct {
+	Message string
+}
+
+func (e *OpenError) Error() string { return ErrStreamRejected.Error() + ": " + e.Message }
+
+func (e *OpenError) Unwrap() error { return ErrStreamRejected }
+
 // Service is a TCP target advertised by the server. Name is the selector
-// used by clients; a numeric port selector is also accepted for every service.
-// Host is the target host for this service. An empty host uses the server's
-// configured default target host. Hosts are included in SERVICE_LIST so
-// clients can distinguish local-target and remote-target services.
+// used by clients; a numeric port selector is also accepted for every
+// non-wildcard service. Host is the target host for this service. An empty
+// host uses the server's configured default target host. Hosts are included in
+// SERVICE_LIST so clients can distinguish local-target and remote-target
+// services.
+//
+// A wildcard service is a proxy rule rather than a fixed target: Host may be
+// "*", a "*.suffix" DNS glob, or a CIDR, and PortEnd > Port describes an
+// inclusive port range. Clients reach wildcard rules through proxy ports, which
+// send a HOST:PORT (or NAME@HOST:PORT) selector naming the destination.
 type Service struct {
 	Name string
 	Host string
 	Port int
+	// PortEnd is the inclusive end of a port range; zero means just Port.
+	PortEnd int
+}
+
+// LastPort returns the inclusive upper bound of the service's port range.
+func (s Service) LastPort() int {
+	if s.PortEnd > s.Port {
+		return s.PortEnd
+	}
+	return s.Port
+}
+
+// IsWildcard reports whether the service is a proxy rule matching many
+// destinations instead of one fixed target.
+func (s Service) IsWildcard() bool {
+	return s.LastPort() != s.Port || strings.ContainsAny(s.Host, "*/")
+}
+
+// Target renders the service destination, e.g. "1180", "google.com:443",
+// "*:443", "*.home.lan:*", or "10.0.0.0/8:8000-8100".
+func (s Service) Target() string {
+	port := strconv.Itoa(s.Port)
+	switch {
+	case s.Port == 1 && s.LastPort() == 65535:
+		port = "*"
+	case s.LastPort() != s.Port:
+		port = port + "-" + strconv.Itoa(s.LastPort())
+	}
+	if s.Host == "" {
+		return port
+	}
+	if strings.Contains(s.Host, ":") {
+		return "[" + s.Host + "]:" + port
+	}
+	return s.Host + ":" + port
 }
 
 // Snapshot reports multiplexed stream pressure for diagnostics and the live
@@ -143,7 +196,7 @@ func (s *Session) OpenService(ctx context.Context, service string) (*Stream, err
 	if !s.client {
 		return nil, errors.New("server sessions cannot open target streams")
 	}
-	if len(service) > maxServiceName {
+	if len(service) > protocol.MaxOpenPayload {
 		return nil, errors.New("service selector is too long")
 	}
 	s.mu.Lock()
@@ -307,7 +360,7 @@ func (s *Session) handleFrame(frame protocol.Frame) error {
 		}
 		stream.markOpened(nil)
 	case protocol.FrameOpenError:
-		stream.markOpened(fmt.Errorf("%w: %s", ErrStreamRejected, frame.Payload))
+		stream.markOpened(&OpenError{Message: string(frame.Payload)})
 		s.removeStream(frame.StreamID)
 	case protocol.FrameData:
 		if err := stream.receiveData(frame.Payload); err != nil {
@@ -365,7 +418,7 @@ func (s *Session) handleOpen(frame protocol.Frame) error {
 func encodeServices(services []Service) []byte {
 	length := 2
 	for _, service := range services {
-		length += 1 + len(service.Name) + 2 + len(service.Host) + 2
+		length += 1 + len(service.Name) + 2 + len(service.Host) + 4
 	}
 	payload := make([]byte, length)
 	binary.BigEndian.PutUint16(payload[:2], uint16(len(services)))
@@ -380,7 +433,8 @@ func encodeServices(services []Service) []byte {
 		copy(payload[offset:], service.Host)
 		offset += len(service.Host)
 		binary.BigEndian.PutUint16(payload[offset:offset+2], uint16(service.Port))
-		offset += 2
+		binary.BigEndian.PutUint16(payload[offset+2:offset+4], uint16(service.LastPort()))
+		offset += 4
 	}
 	return payload
 }
@@ -408,17 +462,22 @@ func decodeServices(payload []byte) ([]Service, error) {
 		}
 		hostLength := int(binary.BigEndian.Uint16(payload[offset : offset+2]))
 		offset += 2
-		if offset+hostLength+2 > len(payload) {
+		if hostLength > maxServiceHost || offset+hostLength+4 > len(payload) {
 			return nil, fmt.Errorf("%w: invalid service host", ErrProtocol)
 		}
 		host := string(payload[offset : offset+hostLength])
 		offset += hostLength
 		port := int(binary.BigEndian.Uint16(payload[offset : offset+2]))
-		offset += 2
-		if port < 1 || port > 65535 {
+		portEnd := int(binary.BigEndian.Uint16(payload[offset+2 : offset+4]))
+		offset += 4
+		if port < 1 || portEnd < port {
 			return nil, fmt.Errorf("%w: invalid service port", ErrProtocol)
 		}
-		services = append(services, Service{Name: name, Host: host, Port: port})
+		service := Service{Name: name, Host: host, Port: port}
+		if portEnd != port {
+			service.PortEnd = portEnd
+		}
+		services = append(services, service)
 	}
 	if offset != len(payload) {
 		return nil, fmt.Errorf("%w: trailing service list data", ErrProtocol)

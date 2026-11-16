@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
@@ -14,10 +15,20 @@ func startLinkFailureReporter(ctx context.Context, session *link.Session, logf f
 	var reported uint64
 	startLinkHealthReporter(ctx, session, func(snapshot link.TransportSnapshot) {
 		if snapshot.DetachCount > reported {
-			logf("BLE link detached: %s; preserving session for reconnect", snapshot.LastDetachReason)
+			detached := session.LastDetachSnapshot()
+			logf("BLE link detached: %s; session=%s preserving session for reconnect; resume-remaining=%s last-rx-age=%s transport-totals %s",
+				detached.LastDetachReason, sessionLabel(session), snapshot.ResumeRemaining.Round(time.Millisecond),
+				detached.DetachedAt.Sub(detached.LastReceived).Round(time.Millisecond), formatTransportDebug(detached, link.TransportSnapshot{}))
 			reported = snapshot.DetachCount
 		}
 	})
+}
+
+// Log a fingerprint rather than the resumable session identifier itself.
+func sessionLabel(session *link.Session) string {
+	id := session.ID()
+	digest := sha256.Sum256(id[:])
+	return fmt.Sprintf("%x", digest[:4])
 }
 
 func startLinkHealthReporter(parent context.Context, session *link.Session, report func(link.TransportSnapshot)) {
@@ -76,7 +87,7 @@ func formatTransportDebug(current, previous link.TransportSnapshot) string {
 		averageSend = sendDuration / time.Duration(sendCalls)
 	}
 	return fmt.Sprintf(
-		"mtu=%d data-tx=%dpkts/%s data-rx=%dpkts/%s ack-tx=%d ack-rx=%d hb-tx=%d hb-rx=%d hb-fail=%d rtx=%d fast-rtx=%d ooo=%d rejected=%d send-api-avg=%s send-api-max=%s outstanding=%s flight=%s cwnd=%dpkts rx-buffer=%s",
+		"mtu=%d data-tx=%dpkts/%s data-rx=%dpkts/%s ack-tx=%d ack-rx=%d hb-tx=%d hb-rx=%d hb-fail=%d rtx=%d fast-rtx=%d ooo=%d rejected=%d send-api-avg=%s send-api-max=%s outstanding=%s flight=%s cwnd=%dpkts rx-buffer=%s binding-rx-dropped=%d",
 		current.PacketMTU,
 		delta(current.DataTXPackets, previous.DataTXPackets),
 		formatBytes(float64(delta(current.DataTXBytes, previous.DataTXBytes))),
@@ -97,5 +108,6 @@ func formatTransportDebug(current, previous link.TransportSnapshot) string {
 		formatBytes(float64(current.FlightBytes)),
 		current.FlightLimitPackets,
 		formatBytes(float64(current.BufferedRXBytes)),
+		current.TransportDroppedPackets,
 	)
 }

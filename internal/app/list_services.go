@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"strconv"
 	"strings"
 	"time"
 
@@ -100,9 +98,9 @@ func ListServices(ctx context.Context, cfg ServicesConfig) error {
 		if name == "" {
 			name = "(default)"
 		}
-		target := strconv.Itoa(service.Port)
-		if service.Host != "" {
-			target = net.JoinHostPort(service.Host, target)
+		target := service.Target()
+		if service.IsWildcard() {
+			target += "\t(proxy rule: use --service LOCAL_PORT:*" + service.Name + ")"
 		}
 		_, _ = fmt.Fprintf(cfg.Output, "%s\t%s\n", name, target)
 	}

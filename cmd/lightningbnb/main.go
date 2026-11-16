@@ -18,6 +18,13 @@ import (
 
 var version = "dev"
 
+func defaultStatsInterval(output io.Writer) time.Duration {
+	if isTerminalWriter(output) {
+		return time.Second
+	}
+	return 10 * time.Second
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -53,12 +60,13 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		scanTimeout := flags.Duration("scan-timeout", 30*time.Second, "duration of each Bluetooth scan")
 		resumeTimeout := flags.Duration("resume-timeout", 60*time.Second, "time active TCP sessions wait for BLE reconnection")
 		maxConnections := flags.Int("max-connections", 32, "maximum active and queued TCP connections")
-		statsInterval := flags.Duration("stats-interval", time.Second, "live traffic stats interval; 0 disables stats")
+		statsInterval := flags.Duration("stats-interval", defaultStatsInterval(errorOutput), "live traffic stats interval; 0 disables stats")
 		compression := flags.Bool("compression", false, "compress multiplexed TCP payloads; server must allow compression")
 		transportDebug := flags.Bool("transport-debug", false, "log reliable-link packet and latency diagnostics")
 		allServices := flags.Bool("all-services", false, "forward every advertised service on its advertised local port")
+		preventSleep := flags.Bool("prevent-sleep", false, "prevent automatic system sleep while the client is running")
 		var serviceValues stringListFlag
-		flags.Var(&serviceValues, "service", "local-port:server-service; may be repeated")
+		flags.Var(&serviceValues, "service", "local-port:server-service, or local-port:* (local-port:*RULE) for a SOCKS5/HTTP proxy port; may be repeated")
 		if err := flags.Parse(args[1:]); err != nil {
 			return flagError(err)
 		}
@@ -115,6 +123,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 			StatsTUI:       isTerminalWriter(errorOutput),
 			Compression:    *compression,
 			TransportDebug: *transportDebug,
+			PreventSleep:   *preventSleep,
 			Interactive:    interactive,
 			Input:          input,
 			Output:         output,
@@ -129,7 +138,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		dialTimeout := flags.Duration("dial-timeout", 10*time.Second, "target TCP connection timeout")
 		resumeTimeout := flags.Duration("resume-timeout", 60*time.Second, "time active TCP sessions wait for BLE reconnection")
 		maxConnections := flags.Int("max-connections", 32, "maximum multiplexed TCP connections")
-		statsInterval := flags.Duration("stats-interval", time.Second, "live traffic stats interval; 0 disables stats")
+		statsInterval := flags.Duration("stats-interval", defaultStatsInterval(errorOutput), "live traffic stats interval; 0 disables stats")
 		benchmark := flags.Bool("benchmark", false, "run the built-in throughput responder instead of forwarding to a TCP target")
 		compression := flags.Bool("compression", false, "allow clients to use compressed multiplexed TCP payloads")
 		transportDebug := flags.Bool("transport-debug", false, "log reliable-link packet and latency diagnostics")
@@ -138,7 +147,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		noBLERecovery := flags.Bool("no-ble-recovery", false, "disable automatic Windows Bluetooth radio and service recovery")
 		serverIDFile := flags.String("server-id-file", "", "persistent server ID file; defaults to the user configuration directory")
 		var serviceValues stringListFlag
-		flags.Var(&serviceValues, "service", "service-name:server-port or service-name:host:port; may be repeated")
+		flags.Var(&serviceValues, "service", "name:port or name:host:port; host may be *, *.domain, or a CIDR and port may be * or a range to allow proxying; may be repeated")
 		if err := flags.Parse(args[1:]); err != nil {
 			return flagError(err)
 		}
@@ -227,6 +236,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		statsInterval := flags.Duration("stats-interval", time.Second, "live traffic stats interval; 0 disables stats")
 		compression := flags.Bool("compression", false, "compress benchmark payloads; server must allow compression")
 		transportDebug := flags.Bool("transport-debug", false, "log reliable-link packet and latency diagnostics")
+		preventSleep := flags.Bool("prevent-sleep", false, "prevent automatic system sleep while the benchmark is running")
 		if err := flags.Parse(args[1:]); err != nil {
 			return flagError(err)
 		}
@@ -256,6 +266,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 			StatsTUI:           isTerminalWriter(errorOutput),
 			Compression:        *compression,
 			TransportDebug:     *transportDebug,
+			PreventSleep:       *preventSleep,
 			SuppressListenAddr: true,
 			Benchmark: &app.BenchmarkClientConfig{
 				Direction:     *direction,
@@ -308,10 +319,10 @@ func flagError(err error) error {
 func printUsage(output io.Writer) {
 	_, _ = fmt.Fprintln(output, `Usage:
   lightningbnb scan [--timeout 10s] [--all]
-  lightningbnb client [--listen-host 127.0.0.1] [--listen-port 0] [--service LOCAL_PORT:SERVICE] [--device ID] [--compression]
-  lightningbnb server (--target-port PORT | --service NAME:PORT or NAME:HOST:PORT ...) [--compression] [--prevent-sleep] [--skip-ble-checks] [--no-ble-recovery]
+  lightningbnb client [--listen-host 127.0.0.1] [--listen-port 0] [--service LOCAL_PORT:SERVICE | LOCAL_PORT:*] [--device ID] [--compression] [--prevent-sleep]
+  lightningbnb server (--target-port PORT | --service NAME:PORT or NAME:HOST:PORT ...; HOST may be *, *.domain, or a CIDR and PORT may be * or FIRST-LAST) [--compression] [--prevent-sleep] [--skip-ble-checks] [--no-ble-recovery]
   lightningbnb services --device ID
-  lightningbnb benchmark [--device ID] [--duration 30s] [--compression]
+  lightningbnb benchmark [--device ID] [--duration 30s] [--compression] [--prevent-sleep]
   lightningbnb version`)
 }
 

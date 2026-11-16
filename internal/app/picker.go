@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -537,11 +535,15 @@ func renderPickerServicesContent(styles pickerStyles, orderedIDs []string, devic
 		if index > 0 {
 			panel.WriteString("\n")
 		}
+		suffix := ""
+		if service.IsWildcard() {
+			suffix = "  (proxy rule)"
+		}
 		if service.Host == "" {
-			panel.WriteString(styles.render(styles.body, fmt.Sprintf("%-14s :%d", name, service.Port)))
+			panel.WriteString(styles.render(styles.body, fmt.Sprintf("%-14s :%s%s", name, service.Target(), suffix)))
 			continue
 		}
-		panel.WriteString(styles.render(styles.body, fmt.Sprintf("%-14s → %s", name, net.JoinHostPort(service.Host, strconv.Itoa(service.Port)))))
+		panel.WriteString(styles.render(styles.body, fmt.Sprintf("%-14s → %s%s", name, service.Target(), suffix)))
 	}
 	return panel.String()
 }
