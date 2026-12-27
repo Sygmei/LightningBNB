@@ -400,7 +400,28 @@ func readServerID(native bluetooth.Device) (ServerID, error) {
 	return id, nil
 }
 
+// waitForRelease waits until a closing transport for the same device has let go
+// of the native connection. Backends share one connection per device, so
+// opening a replacement earlier would let the old transport disconnect it.
+func (a *Adapter) waitForRelease(ctx context.Context, id string) error {
+	a.connectionsMu.Lock()
+	previous := a.connections[id]
+	a.connectionsMu.Unlock()
+	if previous == nil || !previous.closing.Load() {
+		return nil
+	}
+	select {
+	case <-previous.released:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (a *Adapter) connectNative(ctx context.Context, device Device) (bluetooth.Device, error) {
+	if err := a.waitForRelease(ctx, device.ID); err != nil {
+		return bluetooth.Device{}, err
+	}
 	type result struct {
 		device bluetooth.Device
 		err    error
@@ -512,21 +533,27 @@ func (a *Adapter) Connect(ctx context.Context, device Device) (link.PacketConn, 
 		}
 	}
 	conn := newClientPacketConn(device.ID, serverID, native, rx, tx)
-	a.connectionsMu.Lock()
-	a.connections[device.ID] = conn
-	a.connectionsMu.Unlock()
-	conn.onClose = func() {
-		a.connectionsMu.Lock()
-		if a.connections[device.ID] == conn {
-			delete(a.connections, device.ID)
-		}
-		a.connectionsMu.Unlock()
-	}
+	a.register(conn)
 	if err := conn.start(); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("subscribe to LightningBNB transport: %w", err)
 	}
 	return conn, nil
+}
+
+// register routes backend disconnect events for the device to conn until it
+// has closed.
+func (a *Adapter) register(conn *clientPacketConn) {
+	conn.onClose = func() {
+		a.connectionsMu.Lock()
+		if a.connections[conn.id] == conn {
+			delete(a.connections, conn.id)
+		}
+		a.connectionsMu.Unlock()
+	}
+	a.connectionsMu.Lock()
+	a.connections[conn.id] = conn
+	a.connectionsMu.Unlock()
 }
 
 // ConnectedServerID returns the stable identity read on the transport's GATT

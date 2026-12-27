@@ -20,7 +20,12 @@ const (
 	DefaultResumeTimeout  = 60 * time.Second
 	DefaultMaxConnections = 32
 
+	// retransmitInterval is the handshake retry delay and the upper bound of the
+	// DATA retransmission timeout, which otherwise follows the measured round
+	// trip. minRetransmitTimeout leaves room for delayed ACKs and short radio
+	// stalls.
 	retransmitInterval       = time.Second
+	minRetransmitTimeout     = 200 * time.Millisecond
 	heartbeatInterval        = 3 * time.Second
 	heartbeatResponseTimeout = 2 * time.Second
 	heartbeatFailureLimit    = 2
@@ -83,6 +88,24 @@ type binding struct {
 	retransmitAt      time.Time
 	duplicateACK      int
 	flightPackets     int
+
+	// Loss recovery lasts until everything sent before the loss was noticed,
+	// up to recoverUntil, is acknowledged. The receiver retains packets behind
+	// a gap, so only [resendNext, resendUntil) is repeated rather than the whole
+	// flight. Duplicate ACKs are ignored meanwhile: they are echoes of the same
+	// loss, and answering them with more retransmissions would produce more
+	// duplicates indefinitely.
+	recoverUntil  uint64
+	resendNext    uint64
+	resendUntil   uint64
+	resendPackets int
+	timeouts      int // consecutive retransmission timeouts without progress
+
+	// Round-trip estimate from one timed, never retransmitted packet at a time.
+	smoothedRTT time.Duration
+	rttVariance time.Duration
+	rttSequence uint64
+	rttSentAt   time.Time
 }
 
 // Session is a reliable, ordered, resumable byte stream over replaceable BLE
@@ -602,15 +625,17 @@ func (s *Session) nextPacketLocked(b *binding, now time.Time) []byte {
 		b.duplicateACK = 0
 	}
 	if b.sendNext > s.txBase && !b.retransmitAt.IsZero() && !now.Before(b.retransmitAt) {
-		b.sendNext = s.txBase
-		b.retransmitAt = now.Add(retransmitInterval)
-		b.duplicateACK = 0
-		reduceFlightWindow(b)
+		s.beginRecoveryLocked(b)
+		b.timeouts++
+		b.retransmitAt = now.Add(retransmitTimeout(b))
 		s.stats.retransmissions++
 	}
-	payloadSize := b.mtu - 9
-	if payloadSize < 1 {
-		payloadSize = 1
+	payloadSize := dataPayloadSize(b)
+	b.resendNext = max(b.resendNext, s.txBase)
+	if b.resendNext < b.resendUntil {
+		packet := s.dataPacketLocked(b.resendNext, min(payloadSize, int(b.resendUntil-b.resendNext)))
+		b.resendNext += uint64(len(packet) - 9)
+		return packet
 	}
 	// Start with one ACK batch, then grow only while cumulative ACKs advance.
 	// The bounded adaptive window hides ACK latency without letting a complete
@@ -624,18 +649,89 @@ func (s *Session) nextPacketLocked(b *binding, now time.Time) []byte {
 	windowEnd := min(s.txNext, s.txBase+flightWindow)
 	if b.sendNext < windowEnd {
 		payloadSize = min(payloadSize, int(windowEnd-b.sendNext))
-		packet := make([]byte, 9+payloadSize)
-		packet[0] = packetData
-		binary.BigEndian.PutUint64(packet[1:9], b.sendNext)
-		start := int(b.sendNext - s.txBase)
-		copy(packet[9:], s.txBuf[start:start+payloadSize])
+		packet := s.dataPacketLocked(b.sendNext, payloadSize)
 		if b.sendNext == s.txBase && b.retransmitAt.IsZero() {
-			b.retransmitAt = now.Add(retransmitInterval)
+			b.retransmitAt = now.Add(retransmitTimeout(b))
 		}
 		b.sendNext += uint64(payloadSize)
+		if b.rttSentAt.IsZero() && s.txBase >= b.recoverUntil {
+			b.rttSentAt = now
+			b.rttSequence = b.sendNext
+		}
 		return packet
 	}
 	return nil
+}
+
+func dataPayloadSize(b *binding) int { return max(b.mtu-9, 1) }
+
+func (s *Session) dataPacketLocked(seq uint64, size int) []byte {
+	packet := make([]byte, 9+size)
+	packet[0] = packetData
+	binary.BigEndian.PutUint64(packet[1:9], seq)
+	start := int(seq - s.txBase)
+	copy(packet[9:], s.txBuf[start:start+size])
+	return packet
+}
+
+// beginRecoveryLocked schedules the missing packet at txBase and slows down
+// once per loss event, however many duplicate ACKs that event produces.
+func (s *Session) beginRecoveryLocked(b *binding) {
+	b.recoverUntil = max(b.recoverUntil, b.sendNext)
+	s.resendLocked(b, 1)
+	b.duplicateACK = 0
+	// An ACK can no longer be attributed to one particular transmission.
+	b.rttSentAt = time.Time{}
+	reduceFlightWindow(b)
+}
+
+// resendLocked repeats the given number of packets from txBase, which is the
+// first byte the receiver is missing. Data sent since the loss is left alone.
+func (s *Session) resendLocked(b *binding, packets int) {
+	b.resendPackets = min(packets, max(b.flightPackets, initialFlightWindowPackets))
+	b.resendNext = s.txBase
+	b.resendUntil = min(s.txBase+uint64(b.resendPackets*dataPayloadSize(b)), b.recoverUntil)
+}
+
+// continueRecoveryLocked picks what to repeat after an ACK that advanced but
+// stopped short of recoverUntil, exposing the next missing packet.
+func (s *Session) continueRecoveryLocked(b *binding) {
+	switch {
+	case s.txBase > b.resendUntil:
+		// The ACK jumped over retained packets, so losses are isolated.
+		s.resendLocked(b, 1)
+	case s.txBase == b.resendUntil:
+		// Nothing behind the repeated packets was retained. This is a run of
+		// losses; probe further each round trip instead of one packet at a time.
+		s.resendLocked(b, 2*b.resendPackets)
+	}
+}
+
+// retransmitTimeout follows the measured round trip (RFC 6298) and backs off
+// while no ACK advances. It never exceeds the fixed interval used before the
+// first measurement.
+func retransmitTimeout(b *binding) time.Duration {
+	if b.smoothedRTT == 0 {
+		return retransmitInterval
+	}
+	timeout := max(minRetransmitTimeout, b.smoothedRTT+4*b.rttVariance)
+	for range b.timeouts {
+		if timeout >= retransmitInterval {
+			break
+		}
+		timeout *= 2
+	}
+	return min(timeout, retransmitInterval)
+}
+
+func updateRTT(b *binding, sample time.Duration) {
+	if b.smoothedRTT == 0 {
+		b.smoothedRTT = max(sample, 1)
+		b.rttVariance = sample / 2
+		return
+	}
+	b.rttVariance = (3*b.rttVariance + (b.smoothedRTT - sample).Abs()) / 4
+	b.smoothedRTT = max((7*b.smoothedRTT+sample)/8, 1)
 }
 
 // heartbeatLoop actively probes the binding independently of application
@@ -805,6 +901,11 @@ func (s *Session) handleAckLocked(b *binding, expected uint64, now time.Time) er
 	}
 	if s.txBase > previousBase {
 		b.duplicateACK = 0
+		b.timeouts = 0
+		if !b.rttSentAt.IsZero() && s.txBase >= b.rttSequence {
+			updateRTT(b, now.Sub(b.rttSentAt))
+			b.rttSentAt = time.Time{}
+		}
 		if b.flightPackets < initialFlightWindowPackets {
 			b.flightPackets = initialFlightWindowPackets
 		} else if b.flightPackets < maxFlightWindowPackets {
@@ -813,20 +914,23 @@ func (s *Session) handleAckLocked(b *binding, expected uint64, now time.Time) er
 		if b.sendNext < s.txBase {
 			b.sendNext = s.txBase
 		}
+		if s.txBase < b.recoverUntil {
+			s.continueRecoveryLocked(b)
+		} else {
+			b.resendUntil = s.txBase
+		}
 		if b.sendNext > s.txBase {
-			b.retransmitAt = now.Add(retransmitInterval)
+			b.retransmitAt = now.Add(retransmitTimeout(b))
 		} else {
 			b.retransmitAt = time.Time{}
 		}
 		return nil
 	}
-	if expected == s.txBase && b.sendNext > s.txBase {
+	if expected == s.txBase && b.sendNext > s.txBase && s.txBase >= b.recoverUntil {
 		b.duplicateACK++
 		if b.duplicateACK >= fastRetransmitACKs {
-			b.sendNext = s.txBase
-			b.retransmitAt = now.Add(retransmitInterval)
-			b.duplicateACK = 0
-			reduceFlightWindow(b)
+			s.beginRecoveryLocked(b)
+			b.retransmitAt = now.Add(retransmitTimeout(b))
 			s.stats.fastRetransmissions++
 			s.signalLocked()
 		}

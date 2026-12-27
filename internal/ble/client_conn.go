@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,15 +21,21 @@ type clientPacketConn struct {
 	incoming       chan []byte
 	receive        chan []byte
 	done           chan struct{}
-	once           sync.Once
 	sendMu         packetSendLock
 	withACK        bool
 	onClose        func()
 	droppedPackets atomic.Uint64
+
+	closing atomic.Bool
+	// released is closed once the native connection has been let go, so a
+	// replacement for the same device can be opened without being torn down.
+	released          chan struct{}
+	stopNotifications func()
+	disconnect        func()
 }
 
 func newClientPacketConn(id, serverID string, device bluetooth.Device, rx, tx bluetooth.DeviceCharacteristic) *clientPacketConn {
-	return &clientPacketConn{
+	c := &clientPacketConn{
 		id:       id,
 		serverID: serverID,
 		device:   device,
@@ -40,7 +45,11 @@ func newClientPacketConn(id, serverID string, device bluetooth.Device, rx, tx bl
 		incoming: make(chan []byte, 128),
 		receive:  make(chan []byte, 128),
 		done:     make(chan struct{}),
+		released: make(chan struct{}),
 	}
+	c.stopNotifications = func() { _ = c.tx.EnableNotifications(nil) }
+	c.disconnect = func() { _ = c.device.Disconnect() }
+	return c
 }
 
 func (c *clientPacketConn) start() error {
@@ -139,15 +148,21 @@ func (c *clientPacketConn) Close() error {
 	return nil
 }
 
+// close may be entered again before it returns: the Linux backend reports the
+// disconnect from inside Disconnect, and the other backends report it from
+// native callback threads that must not be held up. Only the first caller does
+// the work; the others return immediately instead of waiting for it.
 func (c *clientPacketConn) close(disconnect bool) {
-	c.once.Do(func() {
-		close(c.done)
-		_ = c.tx.EnableNotifications(nil)
-		if disconnect {
-			_ = c.device.Disconnect()
-		}
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
+	if !c.closing.CompareAndSwap(false, true) {
+		return
+	}
+	close(c.done)
+	c.stopNotifications()
+	if disconnect {
+		c.disconnect()
+	}
+	close(c.released)
+	if c.onClose != nil {
+		c.onClose()
+	}
 }

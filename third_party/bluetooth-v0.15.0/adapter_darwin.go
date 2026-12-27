@@ -26,6 +26,11 @@ type Adapter struct {
 	// used to allow multiple callers to call Connect concurrently.
 	connectMap sync.Map
 
+	// disconnectMap is a mapping of peripheralId -> chan struct{}, closed when
+	// CoreBluetooth reports that a disconnect requested by Device.Disconnect
+	// has finished.
+	disconnectMap sync.Map
+
 	connectHandler func(device Device, connected bool)
 }
 
@@ -105,6 +110,9 @@ func (cmd *centralManagerDelegate) DidDiscoverPeripheral(cmgr cbgo.CentralManage
 // DidDisconnectPeripheral when peripheral is disconnected.
 func (cmd *centralManagerDelegate) DidDisconnectPeripheral(cmgr cbgo.CentralManager, prph cbgo.Peripheral, err error) {
 	id := prph.Identifier().String()
+	// Release a waiting Connect last: this event must not be able to consume
+	// the attempt that Connect is about to register for the same peripheral.
+	defer cmd.a.finishDisconnect(id)
 	addr := Address{}
 	uuid, _ := ParseUUID(id)
 	addr.UUID = uuid

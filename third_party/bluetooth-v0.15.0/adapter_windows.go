@@ -64,6 +64,9 @@ func (a *Adapter) CheckPeripheralRole() error {
 }
 
 func awaitAsyncOperation(asyncOperation *foundation.IAsyncOperation, genericParamSignature string) error {
+	if asyncOperation == nil {
+		return errors.New("bluetooth: async operation was not started")
+	}
 	var status foundation.AsyncStatus
 
 	// We need to obtain the GUID of the AsyncOperationCompletedHandler, but its a generic delegate
@@ -79,7 +82,10 @@ func awaitAsyncOperation(asyncOperation *foundation.IAsyncOperation, genericPara
 	})
 	defer handler.Release()
 
-	asyncOperation.SetCompleted(handler)
+	if err := asyncOperation.SetCompleted(handler); err != nil {
+		// The handler will never run, so waiting for it would never end.
+		return fmt.Errorf("wait for async operation: %w", err)
+	}
 
 	// Wait until async operation has stopped, and finish.
 	<-waitChan

@@ -40,3 +40,26 @@ func TestWaitForWriteWithoutResponseTimesOut(t *testing.T) {
 		t.Fatalf("timeout error = %v", err)
 	}
 }
+
+func TestDisableNotificationsDoesNotWaitForConfirmation(t *testing.T) {
+	// The zero peripheral behaves like one whose link is already gone.
+	characteristic := DeviceCharacteristic{&deviceCharacteristic{
+		service: DeviceService{&deviceService{device: Device{deviceInternal: &deviceInternal{}}}},
+	}}
+	callback := func([]byte) {}
+	characteristic.callback.Store(&callback)
+
+	done := make(chan error, 1)
+	go func() { done <- characteristic.EnableNotifications(nil) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("disabling notifications waited for a confirmation")
+	}
+	if characteristic.callback.Load() != nil {
+		t.Fatal("callback is still installed")
+	}
+}

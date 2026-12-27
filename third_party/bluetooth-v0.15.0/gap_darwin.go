@@ -102,6 +102,7 @@ type Device struct {
 }
 
 type deviceInternal struct {
+	adapter  *Adapter
 	delegate *peripheralDelegate
 
 	cm   cbgo.CentralManager
@@ -135,6 +136,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	// race. The single connection result is all this call needs.
 	prphCh := make(chan cbgo.Peripheral, 1)
 
+	a.waitForDisconnect(id, connectCancellationTimeout)
 	a.connectMap.Store(id, prphCh)
 	defer clearConnectAttempt(a, id, prphCh)
 
@@ -155,6 +157,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 			d := Device{
 				Address: address,
 				deviceInternal: &deviceInternal{
+					adapter:                   a,
 					cm:                        a.cm,
 					prph:                      p,
 					servicesChan:              make(chan error),
@@ -197,9 +200,42 @@ func clearConnectAttempt(a *Adapter, id string, attempt chan cbgo.Peripheral) {
 	a.connectMap.CompareAndDelete(id, attempt)
 }
 
+// expectDisconnect records that a disconnect event is due for a peripheral.
+func (a *Adapter) expectDisconnect(id string) {
+	a.disconnectMap.LoadOrStore(id, make(chan struct{}))
+}
+
+// finishDisconnect releases a Connect call waiting for the disconnect event.
+func (a *Adapter) finishDisconnect(id string) {
+	if done, ok := a.disconnectMap.LoadAndDelete(id); ok {
+		close(done.(chan struct{}))
+	}
+}
+
+// waitForDisconnect waits for an earlier disconnect of the same peripheral.
+// Otherwise its late event would be mistaken for the failure of a new
+// connection. The wait is bounded because the event may never arrive.
+func (a *Adapter) waitForDisconnect(id string, timeout time.Duration) {
+	done, ok := a.disconnectMap.Load(id)
+	if !ok {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done.(chan struct{}):
+	case <-timer.C:
+		a.disconnectMap.CompareAndDelete(id, done)
+	}
+}
+
 // Disconnect from the BLE device. This method is non-blocking and does not
-// wait until the connection is fully gone.
+// wait until the connection is fully gone. A later Connect to the same
+// peripheral does.
 func (d Device) Disconnect() error {
+	if d.prph.State() != cbgo.PeripheralStateDisconnected {
+		d.adapter.expectDisconnect(d.prph.Identifier().String())
+	}
 	d.cm.CancelConnect(d.prph)
 	return nil
 }
@@ -252,8 +288,8 @@ func (pd *peripheralDelegate) DidUpdateValueForCharacteristic(prph cbgo.Peripher
 		for _, char := range svc.characteristics {
 
 			if char.characteristic == chr && uuid == char.UUID() { // compare pointers
-				if err == nil && char.callback != nil {
-					char.callback(chr.Value())
+				if callback := char.callback.Load(); err == nil && callback != nil {
+					(*callback)(chr.Value())
 				}
 
 				if char.readChan != nil {
@@ -303,8 +339,11 @@ func (pd *peripheralDelegate) DidUpdateNotificationState(prph cbgo.Peripheral, c
 	if svc, ok := pd.d.services[svcuuid]; ok {
 		for _, char := range svc.characteristics {
 			if char.characteristic == chr && uuid == char.UUID() {
-				if char.notifyChan != nil {
-					char.notifyChan <- err
+				// EnableNotifications may have stopped waiting. Blocking here
+				// would stall every later CoreBluetooth event.
+				select {
+				case char.notifyChan <- err:
+				default:
 				}
 			}
 		}

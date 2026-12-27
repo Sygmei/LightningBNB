@@ -2,11 +2,12 @@
 
 This directory is a complete copy of `tinygo.org/x/bluetooth` v0.15.0. The
 root module pins it with a `replace` directive because the dependency's API is
-unstable and LightningBNB needs Darwin transport fixes that have not appeared
-in an upstream release.
+unstable and LightningBNB needs Darwin and Windows transport fixes that have
+not appeared in an upstream release.
 
-LightningBNB changes two macOS central-mode paths. For
-write-without-response:
+## macOS
+
+For write-without-response:
 
 - `gap_darwin.go` forwards CoreBluetooth's
   `peripheralIsReadyToSendWriteWithoutResponse` delegate callback to a
@@ -25,6 +26,32 @@ The Darwin connection lifecycle also bounds the wait for CoreBluetooth's
 asynchronous cancellation callback and removes a connection-map entry only if
 it still belongs to that attempt. This prevents a timed-out identity probe from
 deleting or consuming the callback for an immediate retry.
+
+Closing a connection does not wait for CoreBluetooth:
+
+- `EnableNotifications(nil)` returns without waiting for a confirmation. It used
+  to block for ten seconds after a lost link, on the serial queue that delivers
+  every CoreBluetooth event.
+- `Connect` waits up to two seconds for the event of an earlier `Disconnect` of
+  the same peripheral, which it could otherwise mistake for its own failure.
+
+## Windows
+
+- `EnableNotifications(nil)` disables notifications. It used to register a nil
+  callback, which crashed on the next notification.
+- `Disconnect` takes effect once, and native device and session objects are not
+  used after it. Windows reports a lost link on its own threads, so releasing
+  them twice or using them afterwards crashed the process. winrt-go passes event
+  registration tokens by address instead of by value, so listeners cannot be
+  removed. They check for a closed device or a missing callback instead.
+- A write that Windows refuses to start returns its error. The missing operation
+  used to be awaited, which crashed.
+- Per-packet buffers, requests, and operations are released.
+
+`gap_windows_test.go` covers the closed-device checks. The root module's test
+run does not include this directory, so run `go test .` here as well.
+
+## Maintenance
 
 The upstream license is retained in `LICENSE`. When a released upstream
 version provides equivalent callback-driven behavior, remove this patch and

@@ -97,9 +97,10 @@ func (a *Adapter) AddService(s *Service) error {
 	writeRequestedHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
 		writeReqArgs := (*genericattributeprofile.GattWriteRequestedEventArgs)(args)
 		reqAsyncOp, err := writeReqArgs.GetRequestAsync()
-		if err != nil {
+		if err != nil || reqAsyncOp == nil {
 			return
 		}
+		defer reqAsyncOp.Release()
 
 		if err = awaitAsyncOperation(reqAsyncOp, genericattributeprofile.SignatureGattWriteRequest); err != nil {
 			return
@@ -111,11 +112,16 @@ func (a *Adapter) AddService(s *Service) error {
 		}
 
 		gattWriteRequest := (*genericattributeprofile.GattWriteRequest)(res)
-
-		buf, err := gattWriteRequest.GetValue()
-		if err != nil {
+		if gattWriteRequest == nil {
 			return
 		}
+		defer gattWriteRequest.Release()
+
+		buf, err := gattWriteRequest.GetValue()
+		if err != nil || buf == nil {
+			return
+		}
+		defer buf.Release()
 
 		offset, err := gattWriteRequest.GetOffset()
 		if err != nil {
@@ -150,9 +156,10 @@ func (a *Adapter) AddService(s *Service) error {
 	readRequestedHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
 		readReqArgs := (*genericattributeprofile.GattReadRequestedEventArgs)(args)
 		reqAsyncOp, err := readReqArgs.GetRequestAsync()
-		if err != nil {
+		if err != nil || reqAsyncOp == nil {
 			return
 		}
+		defer reqAsyncOp.Release()
 
 		if err = awaitAsyncOperation(reqAsyncOp, genericattributeprofile.SignatureGattReadRequest); err != nil {
 			return
@@ -164,6 +171,10 @@ func (a *Adapter) AddService(s *Service) error {
 		}
 
 		gattReadRequest := (*genericattributeprofile.GattReadRequest)(res)
+		if gattReadRequest == nil {
+			return
+		}
+		defer gattReadRequest.Release()
 
 		characteristic := (*genericattributeprofile.GattLocalCharacteristic)(sender)
 		uuid, err := characteristic.GetUuid()

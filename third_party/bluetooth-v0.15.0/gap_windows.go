@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -326,10 +327,45 @@ type Device struct {
 
 	Address Address // the MAC address of the device
 
-	device                        *bluetooth.BluetoothLEDevice
-	session                       *genericattributeprofile.GattSession
-	connectionStatusListenerToken foundation.EventRegistrationToken
-	connectionStatusListener      *foundation.TypedEventHandler
+	device  *bluetooth.BluetoothLEDevice
+	session *genericattributeprofile.GattSession
+	state   *deviceState
+}
+
+var errDeviceClosed = errors.New("bluetooth: device is disconnected")
+
+// deviceState is shared by all copies of a Device. Windows reports a lost link
+// on its own threads, so Disconnect can run there while other goroutines still
+// use the connection or disconnect it themselves. The status listener can also
+// run after Disconnect: winrt-go passes the registration token by address where
+// the ABI expects its value, so removing the listener has no effect.
+type deviceState struct {
+	mu            sync.Mutex
+	closed        bool
+	listenerToken foundation.EventRegistrationToken
+	listener      *foundation.TypedEventHandler
+}
+
+// use runs a call that needs the native device or session, which Disconnect
+// releases. It must not wait for other Bluetooth events.
+func (d Device) use(call func() error) error {
+	if d.state == nil {
+		return errDeviceClosed
+	}
+	d.state.mu.Lock()
+	defer d.state.mu.Unlock()
+	if d.state.closed {
+		return errDeviceClosed
+	}
+	return call()
+}
+
+func (d Device) connectionStatus() (status bluetooth.BluetoothConnectionStatus, err error) {
+	err = d.use(func() (err error) {
+		status, err = d.device.GetConnectionStatus()
+		return err
+	})
+	return status, err
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -404,6 +440,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		device:  bleDevice,
 		session: newSession,
+		state:   &deviceState{},
 	}
 
 	// https://learn.microsoft.com/es-es/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged?view=winrt-26100
@@ -415,7 +452,10 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	)
 
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(connectionStatusChangedGUID), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
-		status, err := bleDevice.GetConnectionStatus()
+		// This fails once the device was disconnected locally. The event is
+		// then stale and must not be mistaken for the loss of a newer
+		// connection to the same address.
+		status, err := device.connectionStatus()
 		if err != nil {
 			return
 		}
@@ -428,49 +468,64 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		}
 	})
 
-	token, err := device.device.AddConnectionStatusChanged(handler)
-
-	device.connectionStatusListenerToken = token
-	device.connectionStatusListener = handler
-
+	// Events are delivered on other threads, where they wait until the
+	// registration is stored.
+	err = device.use(func() error {
+		token, err := device.device.AddConnectionStatusChanged(handler)
+		if err != nil {
+			return err
+		}
+		device.state.listenerToken = token
+		device.state.listener = handler
+		return nil
+	})
 	if err != nil {
 		_ = handler.Release()
-		return device, err
+		_ = device.Disconnect()
+		return Device{}, err
 	}
 
 	return device, nil
 }
 
 // Disconnect from the BLE device. This method is non-blocking and does not
-// wait until the connection is fully gone.
+// wait until the connection is fully gone. Only the first call has an effect.
 func (d Device) Disconnect() error {
+	if d.state == nil {
+		return nil
+	}
+	d.state.mu.Lock()
+	closed := d.state.closed
+	d.state.closed = true
+	d.state.mu.Unlock()
+	if closed {
+		return nil
+	}
+
+	// Nothing else touches the native objects from here on. Close all of them
+	// even if one fails, or Windows keeps the connection open.
 	defer d.device.Release()
 	defer d.session.Release()
-	if d.connectionStatusListener != nil {
-		defer d.connectionStatusListener.Release()
-	}
 
 	d.cancel()
 
-	if err := d.session.Close(); err != nil {
-		return err
+	err := d.session.Close()
+	if d.state.listener != nil {
+		_ = d.device.RemoveConnectionStatusChanged(d.state.listenerToken)
+		d.state.listener.Release()
 	}
-
-	_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
-
-	if err := d.device.Close(); err != nil {
-		return err
+	if closeErr := d.device.Close(); err == nil {
+		err = closeErr
 	}
-
-	return nil
+	return err
 }
 
 // Connected returns whether the device is currently connected.
 func (d Device) Connected() (bool, error) {
-	if d.device == nil {
+	status, err := d.connectionStatus()
+	if errors.Is(err, errDeviceClosed) {
 		return false, nil
 	}
-	status, err := d.device.GetConnectionStatus()
 	if err != nil {
 		return false, err
 	}

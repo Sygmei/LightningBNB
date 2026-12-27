@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -48,7 +50,11 @@ const (
 // services.
 func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	// IAsyncOperation<GattDeviceServicesResult>
-	getServicesOperation, err := d.device.GetGattServicesWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
+	var getServicesOperation *foundation.IAsyncOperation
+	err := d.use(func() (err error) {
+		getServicesOperation, err = d.device.GetGattServicesWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +309,10 @@ type deviceCharacteristic struct {
 	properties     genericattributeprofile.GattCharacteristicProperties
 
 	service DeviceService
+
+	callback  atomic.Pointer[func(buf []byte)]
+	listenMu  sync.Mutex
+	listening bool
 }
 
 // UUID returns the UUID for this DeviceCharacteristic.
@@ -315,8 +325,12 @@ func (c DeviceCharacteristic) Properties() uint32 {
 }
 
 // GetMTU returns the MTU for the characteristic.
-func (c DeviceCharacteristic) GetMTU() (uint16, error) {
-	return c.service.device.session.GetMaxPduSize()
+func (c DeviceCharacteristic) GetMTU() (mtu uint16, err error) {
+	err = c.service.device.use(func() (err error) {
+		mtu, err = c.service.device.session.GetMaxPduSize()
+		return err
+	})
+	return mtu, err
 }
 
 // Write replaces the characteristic value with a new value. The
@@ -357,9 +371,14 @@ func (c DeviceCharacteristic) write(p []byte, mode genericattributeprofile.GattW
 	if err != nil {
 		return 0, err
 	}
+	defer value.Release()
 
 	// IAsyncOperation<GattCommunicationStatus>
 	asyncOp, err := c.characteristic.WriteValueWithOptionAsync(value, mode)
+	if err != nil {
+		return 0, err
+	}
+	defer asyncOp.Release()
 
 	if err := awaitAsyncOperation(asyncOp, genericattributeprofile.SignatureGattCommunicationStatus); err != nil {
 		return 0, err
@@ -430,6 +449,8 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 
 // EnableNotifications enables notifications or indicate in the Client Characteristic
 // Configuration Descriptor (CCCD). And it favors Notify over Indicate.
+//
+// Users may call EnableNotifications with a nil callback to disable notifications.
 func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) error {
 	var err error
 	if c.properties&genericattributeprofile.GattCharacteristicPropertiesNotify != 0 {
@@ -450,6 +471,8 @@ func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) err
 // Configuration Descriptor (CCCD). This means that most peripherals will send a
 // notification with a new value every time the value of the characteristic
 // changes. And you can select the notify/indicate mode as you need.
+//
+// Users may call it with a nil callback to disable notifications.
 func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode, callback func(buf []byte)) error {
 	configValue := genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValueNone
 	if mode == NotificationModeIndicate {
@@ -468,37 +491,41 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		return errInvalidNotificationMode
 	}
 
-	// listen value changed event
-	// TypedEventHandler<GattCharacteristic,GattValueChangedEventArgs>
-	guid := winrt.ParameterizedInstanceGUID(foundation.GUIDTypedEventHandler, genericattributeprofile.SignatureGattCharacteristic, genericattributeprofile.SignatureGattValueChangedEventArgs)
-	valueChangedEventHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
-		valueChangedEvent := (*genericattributeprofile.GattValueChangedEventArgs)(args)
+	if callback == nil {
+		return c.disableNotifications()
+	}
 
-		buf, err := valueChangedEvent.GetCharacteristicValue()
-		if err != nil {
-			return
-		}
+	c.callback.Store(&callback)
+	if err := c.enableNotifications(configValue); err != nil {
+		c.callback.Store(nil)
+		return err
+	}
+	return nil
+}
 
-		reader, err := streams.DataReaderFromBuffer(buf)
-		if err != nil {
-			return
-		}
-		defer reader.Release()
-
-		buflen, err := buf.GetLength()
-		if err != nil {
-			return
-		}
-
-		data, err := reader.ReadBytes(buflen)
-		if err != nil {
-			return
-		}
-
-		callback(data)
+// disableNotifications stops passing on values at once and asks the peripheral
+// to stop sending them. It does not wait for the answer, so it can be used while
+// the connection is being closed.
+func (c DeviceCharacteristic) disableNotifications() error {
+	c.callback.Store(nil)
+	var writeOp *foundation.IAsyncOperation
+	// Writing after Disconnect could make Windows connect again.
+	err := c.service.device.use(func() (err error) {
+		writeOp, err = c.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValueNone)
+		return err
 	})
-	_, err := c.characteristic.AddValueChanged(valueChangedEventHandler)
+	if errors.Is(err, errDeviceClosed) {
+		return nil
+	}
 	if err != nil {
+		return err
+	}
+	writeOp.Release()
+	return nil
+}
+
+func (c DeviceCharacteristic) enableNotifications(configValue genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValue) error {
+	if err := c.listenForValues(); err != nil {
 		return err
 	}
 
@@ -506,6 +533,7 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 	if err != nil {
 		return err
 	}
+	defer writeOp.Release()
 
 	// IAsyncOperation<GattCommunicationStatus>
 	if err := awaitAsyncOperation(writeOp, genericattributeprofile.SignatureGattCommunicationStatus); err != nil {
@@ -523,5 +551,57 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		return errEnableNotificationsFailed
 	}
 
+	return nil
+}
+
+// listenForValues registers the value changed listener once per characteristic
+// and leaves it registered. winrt-go cannot remove listeners (see deviceState),
+// so the listener looks up the current callback for every value instead.
+func (c DeviceCharacteristic) listenForValues() error {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	if c.listening {
+		return nil
+	}
+
+	// TypedEventHandler<GattCharacteristic,GattValueChangedEventArgs>
+	guid := winrt.ParameterizedInstanceGUID(foundation.GUIDTypedEventHandler, genericattributeprofile.SignatureGattCharacteristic, genericattributeprofile.SignatureGattValueChangedEventArgs)
+	valueChangedEventHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
+		callback := c.callback.Load()
+		if callback == nil {
+			return
+		}
+		valueChangedEvent := (*genericattributeprofile.GattValueChangedEventArgs)(args)
+
+		buf, err := valueChangedEvent.GetCharacteristicValue()
+		if err != nil || buf == nil {
+			return
+		}
+		defer buf.Release()
+
+		reader, err := streams.DataReaderFromBuffer(buf)
+		if err != nil {
+			return
+		}
+		defer reader.Release()
+
+		buflen, err := buf.GetLength()
+		if err != nil {
+			return
+		}
+
+		data, err := reader.ReadBytes(buflen)
+		if err != nil {
+			return
+		}
+
+		(*callback)(data)
+	})
+	// The characteristic keeps its own reference to the listener.
+	defer valueChangedEventHandler.Release()
+	if _, err := c.characteristic.AddValueChanged(valueChangedEventHandler); err != nil {
+		return err
+	}
+	c.listening = true
 	return nil
 }

@@ -3,6 +3,7 @@ package bluetooth
 import (
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinygo-org/cbgo"
@@ -216,7 +217,7 @@ type deviceCharacteristic struct {
 	service DeviceService
 
 	characteristic cbgo.Characteristic
-	callback       func(buf []byte)
+	callback       atomic.Pointer[func(buf []byte)]
 	readChan       chan error
 	writeChan      chan error
 	notifyChan     chan error
@@ -292,16 +293,23 @@ func waitForWriteWithoutResponse(canSend func() bool, ready <-chan struct{}, tim
 // Configuration Descriptor (CCCD). This means that most peripherals will send a
 // notification with a new value every time the value of the characteristic
 // changes.
-// Users may call EnableNotifications with a nil callback to disable notifications.
+//
+// Users may call EnableNotifications with a nil callback to disable
+// notifications. That returns without waiting for confirmation, so it is safe
+// to call from a connect handler: CoreBluetooth delivers confirmations on the
+// same serial queue that runs the handler, and sends none for a lost link.
 func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) error {
-	c.notifyChan = make(chan error)
-
 	if callback == nil {
-		c.service.device.prph.SetNotify(false, c.characteristic)
-	} else {
-		c.callback = callback
-		c.service.device.prph.SetNotify(true, c.characteristic)
+		c.callback.Store(nil)
+		if prph := c.service.device.prph; prph.State() == cbgo.PeripheralStateConnected {
+			prph.SetNotify(false, c.characteristic)
+		}
+		return nil
 	}
+
+	c.notifyChan = make(chan error, 1)
+	c.callback.Store(&callback)
+	c.service.device.prph.SetNotify(true, c.characteristic)
 
 	// Wait for CoreBluetooth to confirm the notification state change.
 	var err error
@@ -314,13 +322,8 @@ func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) err
 	c.notifyChan = nil
 
 	if err != nil {
-		c.callback = nil
+		c.callback.Store(nil)
 		return err
-	}
-
-	// Clear callback after confirmed disable.
-	if callback == nil {
-		c.callback = nil
 	}
 
 	return nil
