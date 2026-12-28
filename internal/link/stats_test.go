@@ -1,8 +1,10 @@
 package link
 
 import (
+	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -66,7 +68,51 @@ func TestTransportSnapshotTracksPacketsACKsAndOutstandingBytes(t *testing.T) {
 	if clientStats.OutstandingBytes != 0 {
 		t.Fatalf("client still has %d outstanding bytes", clientStats.OutstandingBytes)
 	}
-	if clientStats.SendCalls < clientStats.DataTXPackets || clientStats.MaxSendDuration <= 0 {
-		t.Fatalf("client send timing stats = %+v", clientStats)
+	if clientStats.SendCalls < clientStats.DataTXPackets {
+		t.Fatalf("client send stats = %+v", clientStats)
 	}
+}
+
+// slowConn makes every send take a known time.
+type slowConn struct {
+	PacketConn
+	delay time.Duration
+}
+
+func (c slowConn) Send(ctx context.Context, packet []byte) error {
+	time.Sleep(c.delay)
+	return c.PacketConn.Send(ctx, packet)
+}
+
+// The fake clock matters: the Windows clock only advances every 0.5 to 16 ms,
+// so an in-memory send measured with it usually lasts exactly zero.
+func TestTransportSnapshotTracksSendDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 3 * time.Millisecond
+		client, err := NewSession(Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := NewSessionWithID(client.ID(), Config{})
+		clientConn, serverConn := fakePacketPair(80, 64)
+		bindPair(t, client, server, slowConn{clientConn, delay}, serverConn)
+		// Fake time stops with this function, so let sleeping goroutines notice
+		// the closed link first. Deferred calls run last to first.
+		defer time.Sleep(time.Second)
+		defer server.Close()
+		defer client.Close()
+
+		if _, err := client.Write(make([]byte, 2048)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(server, make([]byte, 2048)); err != nil {
+			t.Fatal(err)
+		}
+
+		stats := client.TransportSnapshot()
+		if stats.SendCalls == 0 || stats.MaxSendDuration != delay || stats.SendDuration != time.Duration(stats.SendCalls)*delay {
+			t.Fatalf("send timing = %d calls, total %s, longest %s, want %s each",
+				stats.SendCalls, stats.SendDuration, stats.MaxSendDuration, delay)
+		}
+	})
 }
